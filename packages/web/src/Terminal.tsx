@@ -97,18 +97,6 @@ type Bridge = {
       bundle: string;
       bundleExists: boolean;
     }>;
-    run: (
-      channelId: string,
-      prompt: string,
-      byOwner: boolean,
-      actor?: { id: string; handle: string },
-    ) => Promise<{ ok: boolean; error?: string }>;
-    stop: (channelId: string) => Promise<boolean>;
-    status: (channelId: string) => Promise<{ running: boolean }>;
-    policy: (patch?: Partial<AgentPolicy>) => Promise<AgentPolicy>;
-    onEvent: (cb: (channelId: string, e: AgentRunEvent) => void) => () => void;
-    sessions: (actorId: string) => Promise<AgentSessionSummary[]>;
-    session: (id: string, actorId: string) => Promise<AgentSession | null>;
   };
   onFullscreen?: (cb: (full: boolean) => void) => () => void;
   screen?: {
@@ -122,44 +110,9 @@ type Bridge = {
   };
 };
 
-/** Owned by the machine, not the server: a teammate's message starting a shell
- *  on this laptop is remote code execution, so the laptop keeps its own veto. */
 /** What a project folder may say about itself: which workspace it belongs
  *  to. Never a credential — see the writer in the main process. */
 export type ProjectConfig = { server: string; workspace?: string };
-
-export type AgentPolicy = {
-  enabled: boolean;
-  triggerFrom: "owner" | "anyone";
-  maxBudgetUsd: number;
-  restrictOthers: boolean;
-};
-
-export type AgentSessionSummary = {
-  id: string;
-  actorId: string | null;
-  actorHandle: string | null;
-  channelId: string;
-  /** Claude Code's own session id — `claude --resume <this>` reopens it. */
-  sessionId: string | null;
-  prompt: string;
-  model: string | null;
-  startedAt: string;
-  endedAt: string | null;
-  status: string;
-  costUsd: number | null;
-  turns: number | null;
-};
-
-export type AgentSession = AgentSessionSummary & { events: AgentRunEvent[] };
-
-export type AgentRunEvent =
-  | { type: "start"; sessionId: string; model: string }
-  | { type: "text"; text: string }
-  | { type: "tool"; name: string; input: unknown }
-  | { type: "tool_result"; name: string; ok: boolean }
-  | { type: "end"; subtype: string; costUsd: number | null; turns: number | null }
-  | { type: "error"; message: string };
 
 export const bridge = (): Bridge | null =>
   (globalThis as unknown as { bulletz?: Bridge }).bulletz ?? null;

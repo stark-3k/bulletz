@@ -26,7 +26,6 @@ import { Onboarding, type OnboardingState } from "./Onboarding.tsx";
 import {
   TerminalPane,
   bridge,
-  type AgentPolicy,
 } from "./Terminal.tsx";
 import { Widget, type WidgetRow } from "./Widget.tsx";
 import { Apps } from "./Apps.tsx";
@@ -81,11 +80,14 @@ function tombstone(e: Event): { who: string | undefined; note: string } {
   };
 }
 
+/** Shown only to the person who asked. These used to be posted into the
+ *  channel, so a missing local session on one laptop became a message the
+ *  whole team read. */
 const AGENT_UNAVAILABLE = {
-  "no-session": "_No agent session running. Open or start an Agent tab below._",
+  "no-session": "No agent session running. Open or start an Agent tab below, then ask again.",
   // Naming the fix matters: the session is right there and looks alive, so
   // "no agent" would read as a lie.
-  stale: "_The agent session below was started against a different workspace. Restart it from the Agent tab and ask again._",
+  stale: "The agent session below was started against a different workspace. Restart it from the Agent tab and ask again.",
 } as const;
 
 export function App() {
@@ -687,6 +689,8 @@ function Workspace({
     },
     [activeId, channels],
   );
+  /** Why the last ask did not reach the agent; local to this window. */
+  const [agentNotice, setAgentNotice] = useState<string | null>(null);
   const [liveNotifs, setLiveNotifs] = useState<import("@bulletz/shared").Notification[]>([]);
   const [localNotifs, setLocalNotifs] = useState<LocalNotification[]>([]);
   const [unreadByChannel, setUnreadByChannel] = useState<Record<string, { unread: number; mentions: number }>>({});
@@ -697,7 +701,6 @@ function Workspace({
   const [showArchived, setShowArchived] = useState(
     () => localStorage.getItem("bulletz.showArchived") === "1",
   );
-  const [policy, setPolicy] = useState<AgentPolicy | null>(null);
   const [surface, setSurface] = useState<"chat" | "apps">(
     () => (localStorage.getItem("bulletz.surface") as "chat" | "apps") ?? "chat",
   );
@@ -943,9 +946,9 @@ function Workspace({
       );
 
       const outcome = sendToAgent(prompt);
-      if (outcome !== "sent") await api.postMessage(activeId, AGENT_UNAVAILABLE[outcome]);
+      setAgentNotice(outcome === "sent" ? null : AGENT_UNAVAILABLE[outcome]);
     },
-    [activeId, api, sendToAgent, framedAsk],
+    [activeId, sendToAgent, framedAsk],
   );
 
   const voice = useVoice(socket, peerId, api.baseUrl, api.authToken);
@@ -1022,7 +1025,7 @@ function Workspace({
       // The agent is a live session now, not a one-shot run: the ask is typed
       // into it the way you would type it yourself, and you can keep talking.
       const outcome = sendToAgent(framedAsk(prompt));
-      if (outcome !== "sent") await api.postMessage(activeId, AGENT_UNAVAILABLE[outcome]);
+      setAgentNotice(outcome === "sent" ? null : AGENT_UNAVAILABLE[outcome]);
     } else if (task?.[1]) {
       await api.createTask({ title: task[1].trim(), channel_id: activeId });
       if (!connected) await refreshData.task();
@@ -1248,7 +1251,12 @@ function Workspace({
               onAskAgent={askAgent}
             />
           </div>
-          <Composer disabled={!activeId} onSubmit={submit} policy={policy} onPolicy={setPolicy} />
+          <Composer
+            disabled={!activeId}
+            onSubmit={submit}
+            notice={agentNotice}
+            onDismissNotice={() => setAgentNotice(null)}
+          />
         </div>
         </>
 
@@ -2107,7 +2115,10 @@ function Message({
                 placeholder="What should the agent do with this?"
                 onChange={(ev) => setInstruction(ev.target.value)}
                 onKeyDown={(ev) => {
-                  if (ev.key === "Escape") setAsking(false);
+                  if (ev.key === "Escape") {
+                    setAsking(false);
+                    setInstruction("");
+                  }
                   if (ev.key === "Enter" && !ev.shiftKey) {
                     ev.preventDefault();
                     const text = instruction.trim();
@@ -2132,8 +2143,18 @@ function Message({
                 Ask
               </button>
             </div>
-            <div className="ask-hint">
-              The agent gets this message plus your instruction, and replies in its thread.
+            <div className="ask-bar">
+              <button
+                onClick={() => {
+                  setAsking(false);
+                  setInstruction("");
+                }}
+              >
+                Cancel
+              </button>
+              <span className="ask-hint">
+                The agent gets this message plus your instruction, and replies in its thread · Esc to cancel
+              </span>
             </div>
           </div>
         )}
@@ -2225,13 +2246,14 @@ function Memory({
 function Composer({
   disabled,
   onSubmit,
-  policy,
-  onPolicy,
+  notice,
+  onDismissNotice,
 }: {
   disabled: boolean;
   onSubmit: (text: string) => Promise<void>;
-  policy: AgentPolicy | null;
-  onPolicy: (p: AgentPolicy) => void;
+  /** A message for this person only, such as why their ask went nowhere. */
+  notice: string | null;
+  onDismissNotice: () => void;
 }) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
@@ -2252,6 +2274,14 @@ function Composer({
 
   return (
     <div className="composer">
+      {notice && (
+        <div className="composer-notice" role="status">
+          <span>{notice}</span>
+          <button aria-label="Dismiss" onClick={onDismissNotice}>
+            ×
+          </button>
+        </div>
+      )}
       <div className="composer-box">
         <textarea
           ref={ta}
@@ -2281,23 +2311,6 @@ function Composer({
         <code>@agent</code> prompt · <code>/decide</code> stmt -- why ·{" "}
         <code>/constrain</code> rule -- why · <code>/task</code> title ·{" "}
         <code>/about</code> summary · <code>/link</code> kind label url
-        {policy && (
-          <button
-            className={`policy-chip${policy.enabled ? " on" : ""}`}
-            title={
-              policy.enabled
-                ? `Chat can start agent runs on this machine · cap $${policy.maxBudgetUsd} per turn`
-                : "Chat-triggered agent runs are off on this machine"
-            }
-            onClick={() => {
-              void bridge()
-                ?.agent?.policy({ enabled: !policy.enabled })
-                .then(onPolicy);
-            }}
-          >
-            {policy.enabled ? `@agent on · $${policy.maxBudgetUsd}/turn` : "@agent off"}
-          </button>
-        )}
       </div>
     </div>
   );
