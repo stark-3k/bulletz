@@ -1,7 +1,7 @@
 import { spawn as spawnPty, type IPty } from "node-pty";
 import { BrowserWindow, Notification, app, desktopCapturer, dialog, ipcMain, nativeImage, session, shell, systemPreferences } from "electron";
 import { execFile, execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { accessSync, constants as fsConstants, existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -46,15 +46,43 @@ function readProjects(): Projects {
   }
 }
 
+/**
+ * Can this process actually work in the folder, not merely see that it exists?
+ *
+ * existsSync answers yes for a folder macOS will not let us into: one under
+ * Documents, Desktop or iCloud Drive whose permission was never granted — or
+ * was granted to a previous build, since an ad-hoc signed app is a new app to
+ * macOS after every update. Starting a shell there fails deep inside node-pty
+ * with "posix_spawnp failed". Treating it as unchosen sends the person back to
+ * the folder picker instead, which they can act on.
+ */
+function canEnter(dir: string): boolean {
+  try {
+    accessSync(dir, fsConstants.R_OK | fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function storedProject(serverUrl?: string | null): string | null {
   const raw = readProjects();
-  const usable = (d?: string) => (typeof d === "string" && d && existsSync(d) ? d : null);
+  const usable = (d?: string) => (typeof d === "string" && d && canEnter(d) ? d : null);
   const key = serverUrl ?? storedServer();
   if (key && raw.byServer?.[key]) return usable(raw.byServer[key]);
   // The pre-multi-workspace file held one folder with no server attached. It
   // stands in until this workspace has a folder of its own, which is what the
   // single-workspace install should see: no change at all.
   return usable(raw.dir);
+}
+
+/** A folder that was chosen and is still there, but that this process cannot
+ *  enter — so the pane can say that, rather than ask for a choice already made. */
+function blockedProject(): string | null {
+  const raw = readProjects();
+  const key = storedServer();
+  const d = (key && raw.byServer?.[key]) || raw.dir;
+  return typeof d === "string" && d && existsSync(d) && !canEnter(d) ? d : null;
 }
 
 function storeProject(dir: string | null, serverUrl?: string | null) {
@@ -162,6 +190,10 @@ async function adoptShellPath() {
     const { stdout } = await exec(shell, ["-ilc", 'printf "%s" "$PATH"'], {
       encoding: "utf8",
       timeout: 5000,
+      // An interactive shell runs the whole of someone's dotfiles, and
+      // oh-my-zsh's update check can stop to ask a question nobody will
+      // answer — every terminal then waits out the full timeout first.
+      env: { ...process.env, DISABLE_AUTO_UPDATE: "true", ZSH_DISABLE_AUTO_UPDATE: "1" },
     });
     const out = stdout.trim();
     if (!out.includes("/")) return;
@@ -504,6 +536,33 @@ function resolveAgentCommand(): AgentCommand | null {
   return null;
 }
 
+/**
+ * Say why a terminal would not start, in terms someone can act on.
+ *
+ * node-pty reports almost every failure as "posix_spawnp failed", whether the
+ * command is missing, the folder is off limits, or its own helper could not be
+ * run. Telling those apart from here is guesswork, so this checks the two
+ * causes that are cheap to confirm and names them.
+ */
+function explainSpawnFailure(e: unknown, file: string, cwd: string): string {
+  const detail = e instanceof Error ? e.message : String(e);
+  if (!canEnter(cwd)) {
+    return (
+      `macOS is not letting Bulletz into ${cwd}. Allow it under System Settings › ` +
+      "Privacy & Security › Files and Folders, or choose a folder outside Documents, " +
+      `Desktop and iCloud Drive. (${detail})`
+    );
+  }
+  const found = isAbsolute(file) ? existsSync(file) : onPath(file);
+  if (!found) {
+    return (
+      `Could not find \`${file}\` on your PATH. Set the full path to it in Settings, ` +
+      `or check that it runs in a normal terminal. (${detail})`
+    );
+  }
+  return `Could not start \`${file}\` in ${cwd}. (${detail})`;
+}
+
 /** A pty plus a bounded replay buffer.
  *
  *  The renderer can go away at any moment — a reload, a hot update — and the
@@ -604,13 +663,6 @@ function record(t: Terminal, data: string) {
   }
 }
 
-/* ----------------------------- agent policy ----------------------------- */
-// Lives on disk, owned by this machine. A teammate's chat message starting a
-// shell here is remote code execution, so the laptop keeps its own veto rather
-// than trusting a server-side permission.
-
-/** Posts an agent's turn into the shared channel, so the work is visible to the
- *  whole team instead of dying in one person's scrollback. */
 /** macOS reads the icon from the bundle's Info.plist, which only exists once
  *  the app is packaged. Running from source there is no bundle, so the dock
  *  shows Electron's own atom unless it is set explicitly at runtime. */
@@ -759,8 +811,6 @@ app.whenReady().then(() => {
 
   const win = createWindow();
 
-  /** Runs still in flight, accumulating their transcript until they finish. */
-
   /* ------------------------------ terminal ------------------------------ */
 
   ipcMain.handle(
@@ -773,14 +823,18 @@ app.whenReady().then(() => {
     // Nothing is started in a folder nobody chose. The pane says so and offers
     // the picker, which is a far better first run than silently taking $HOME.
     if (!projectPicked()) {
+      const blocked = blockedProject();
       return {
         cwd: "",
         shell: "",
         replay: "",
         reattached: false,
         needsProject: true,
-        error:
-          "Choose the folder Bulletz should work in. Until then there is no " +
+        error: blocked
+          ? `macOS is not letting Bulletz into ${blocked}. Allow it under System Settings › ` +
+            "Privacy & Security › Files and Folders (updates of an unsigned build can reset " +
+            "this), or choose another folder."
+          : "Choose the folder Bulletz should work in. Until then there is no " +
           "safe place to start — your home directory would put every file you " +
           "own in the agent's reach.",
       };
@@ -840,19 +894,34 @@ app.whenReady().then(() => {
     const shellPath = process.env.SHELL ?? "/bin/zsh";
     const file = agent ? agent.command : shellPath;
     const argv = agent ? agent.args : ["-l"];
-    const pty = spawnPty(file, argv, {
-      name: "xterm-256color",
-      cols: cols || 80,
-      rows: rows || 24,
-      cwd: projectRoot(),
-      env: {
-        ...(process.env as Record<string, string>),
-        // `claude` started in this pane is an agent too, so it posts as one.
-        ...agentEnv(),
-        TERM: "xterm-256color",
-        BULLETZ_PROJECT: projectRoot(),
-      },
-    });
+    let pty: IPty;
+    try {
+      pty = spawnPty(file, argv, {
+        name: "xterm-256color",
+        cols: cols || 80,
+        rows: rows || 24,
+        cwd: projectRoot(),
+        env: {
+          ...(process.env as Record<string, string>),
+          // `claude` started in this pane is an agent too, so it posts as one.
+          ...agentEnv(),
+          TERM: "xterm-256color",
+          BULLETZ_PROJECT: projectRoot(),
+        },
+      });
+    } catch (e) {
+      // Returned rather than thrown: a rejected invoke reaches the pane as
+      // "Error invoking remote method 'term:spawn'", which names nothing the
+      // person can fix.
+      return {
+        cwd: projectRoot(),
+        shell: "",
+        replay: "",
+        reattached: false,
+        needsAgent: Boolean(agent),
+        error: explainSpawnFailure(e, file, projectRoot()),
+      };
+    }
 
     const term: Terminal = { pty, buffer: [], bytes: 0, kind: want, startedWith: envFingerprint() };
 
