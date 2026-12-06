@@ -14,9 +14,9 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
           cache: npm
@@ -39,3 +39,41 @@ jobs:
         run: |
           npm run build -w @bulletz/web -- --mode package
           node packages/desktop/scripts/check-no-secrets.mjs
+
+  # The server ships as a container and the Dockerfile was never exercised
+  # until a deploy ran it. Ten commits of server changes went out that way, so
+  # the first test of a build was production trying to start. A broken COPY or
+  # a missing build step is a green commit and a dead deploy; this makes it a
+  # red commit instead.
+  #
+  # Built, not pushed. Nothing here publishes an image — this only answers
+  # "would a deploy of this commit come up at all".
+  image:
+    name: Server image builds
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build the server image
+        run: docker build -t bulletz-server:ci .
+
+      # Building proves it compiles and copies; this proves it starts, which
+      # is a different claim. No database is reachable, so the entrypoint is
+      # expected to refuse — and refusing for the RIGHT reason is the signal.
+      - name: It starts far enough to want a database
+        run: |
+          set +e
+          OUT=$(docker run --rm --env DATABASE_URL= bulletz-server:ci 2>&1)
+          CODE=$?
+          echo "$OUT"
+          if [ "$CODE" -eq 0 ]; then
+            echo "::error::the server started with no DATABASE_URL — the entrypoint guard is gone"
+            exit 1
+          fi
+          case "$OUT" in
+            *"DATABASE_URL is not set"*)
+              echo "entrypoint refused for the expected reason" ;;
+            *)
+              echo "::error::container failed for an unexpected reason — see the output above"
+              exit 1 ;;
+          esac

@@ -56,6 +56,28 @@ services:
       CORS_ORIGINS: ${CORS_ORIGINS:-}
     expose:
       - "4000"
+    # Started is not the same as working. Only `db` had a healthcheck, so a
+    # server container that came up and then failed every query still counted
+    # as healthy, and nothing — Docker, Traefik or Dokploy — had a signal to
+    # hold a bad release back with. /health runs a real `select 1`, so this
+    # answers the question that matters rather than "is the process alive".
+    #
+    # Node is already in the image, which avoids adding curl to a runtime
+    # layer purely so a healthcheck can speak HTTP.
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:'+(process.env.PORT||4000)+'/health').then(r=>r.json()).then(j=>process.exit(j.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      # Migrations run before the server binds, and a cold start with a large
+      # schema change is slower than a steady-state check should allow for.
+      start_period: 60s
 
 volumes:
   bulletz-pgdata:
